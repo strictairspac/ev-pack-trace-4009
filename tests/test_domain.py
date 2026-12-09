@@ -24,15 +24,41 @@ class VehicleReadingsTests(TestCase):
         self.assertEqual(result["items"][0]["id"], "EV-PEAR")
         self.assertIn("future_observation", result["excluded"])
 
-    def test_under_sampled_new_reading_does_not_reuse_old_score(self):
+    def test_under_sampled_new_reading_falls_back_to_earlier_evidence(self):
         raw = RECORDS[0]["readings"][0]
-        feature, rejected = latest([raw, {**raw, "sequence": 13, "samples": 2}], 170, POLICY)
+        # 新到一批欠采样摘要：不能靠它的高值冒尖，但旧的合格批次仍可采信。
+        feature, warnings = latest([raw, {**raw, "sequence": 13, "samples": 2}], 170, POLICY)
+        self.assertEqual(feature.sequence, 12)
+        self.assertEqual(warnings, ["under_sampled"])
+
+    def test_under_sampled_only_evidence_is_quarantined(self):
+        raw = RECORDS[0]["readings"][0]
+        feature, rejected = latest([{**raw, "samples": 2}], 170, POLICY)
         self.assertIsNone(feature)
         self.assertEqual(rejected, ["under_sampled"])
 
+    def test_same_batch_across_stations_is_merged_not_quarantined(self):
+        raw = RECORDS[0]["readings"][0]
+        # 同序列、多工位、健康结论一致：合并采样数后仍是同一批可信证据。
+        feature, warnings = latest([raw, {**raw, "station": "west"}, {**raw, "station": "east"}], 170, POLICY)
+        self.assertEqual(feature.sequence, 12)
+        self.assertEqual(feature.samples, raw["samples"] * 3)
+        self.assertEqual(warnings, [])
+
+    def test_late_same_batch_reading_is_merged_into_vehicle(self):
+        raw = RECORDS[0]["readings"][0]
+        late = {**raw, "station": "west", "captured": 119}
+        feature, warnings = latest([raw, late], 170, POLICY)
+        self.assertEqual(feature.sequence, 12)
+        self.assertEqual(feature.captured, 120)
+        self.assertEqual(feature.samples, raw["samples"] * 2)
+        self.assertEqual(warnings, [])
+
     def test_conflicting_sequence_quarantines_vehicle(self):
         raw = RECORDS[0]["readings"][0]
-        _, warnings = latest([raw, {**raw, "station": "west"}], 170, POLICY)
+        # 同序列但健康基点互相矛盾，才退回 conflicting_sequence 复测。
+        contradiction = {**raw, "station": "west", "health_percent": "61.00"}
+        _, warnings = latest([raw, contradiction], 170, POLICY)
         self.assertEqual(warnings, ["conflicting_sequence"])
 
     def test_lower_observed_range_controls_result(self):
@@ -55,3 +81,21 @@ class VehicleReadingsTests(TestCase):
         change = apply("record_inspection", payload, RECORDS, POLICY, {})
         self.assertEqual(len(RECORDS[0]["readings"]), 1)
         self.assertEqual(self.search(records=[*change["changes"], *RECORDS[1:]])["items"][0]["id"], "EV-REED")
+
+    def test_late_same_batch_reading_merges_into_vehicle(self):
+        raw = RECORDS[0]["readings"][0]
+        late = {**raw, "station": "west"}
+        payload = {"id": "EV-PEAR", "revision": 1, "received_at": 165, "reading": late}
+        change = apply("record_inspection", payload, RECORDS, POLICY, {})
+        updated = change["changes"][0]
+        self.assertEqual(len(updated["readings"]), 2)
+        feature, warnings = latest(updated["readings"], 170, POLICY)
+        self.assertEqual(feature.samples, raw["samples"] * 2)
+        self.assertEqual(warnings, [])
+
+    def test_conflicting_same_batch_reading_is_rejected_for_recheck(self):
+        raw = RECORDS[0]["readings"][0]
+        contradiction = {**raw, "station": "west", "health_percent": "61.00"}
+        payload = {"id": "EV-PEAR", "revision": 1, "received_at": 165, "reading": contradiction}
+        with self.assertRaisesRegex(ValueError, "互相矛盾"):
+            apply("record_inspection", payload, RECORDS, POLICY, {})

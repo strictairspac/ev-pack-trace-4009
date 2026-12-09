@@ -18,10 +18,18 @@ def apply(command, payload, records, policy, context):
         if at < normalized.captured:
             raise ValueError("到件时间早于采样时间")
         history = [row for row in current["readings"] if isinstance(row, dict)]
-        if any(type(row.get("sequence")) is int and row["sequence"] >= normalized.sequence for row in history):
+        if any(type(row.get("sequence")) is int and row["sequence"] > normalized.sequence for row in history):
             raise ValueError("迟到或重复摘要不能覆盖较新序列")
         if any(type(row.get("captured")) is int and row["captured"] > normalized.captured for row in history):
             raise ValueError("观测时间不能倒退")
+        same_batch = [row for row in history if type(row.get("sequence")) is int
+                      and row["sequence"] == normalized.sequence]
+        if same_batch:
+            # 晚到的同批检测记录并入本车：结论一致才接受，结论矛盾则退回复测。
+            for row in same_batch:
+                prior = normalize(row, policy)
+                if prior is not None and prior.health != normalized.health:
+                    raise ValueError("同批检测结论互相矛盾，需退回复测")
         updated["readings"] = [*history[-63:], raw]
     elif command in ("hold_listing", "restore_listing"):
         state = "held" if command == "hold_listing" else "listed"
